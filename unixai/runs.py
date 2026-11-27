@@ -276,6 +276,13 @@ def _scheduled_vuln_scan() -> None:
         notify.vulns_scanned(satellite.scan_bags("zamanlayıcı"))
     except Exception as e:
         print(f"[zamanlayıcı] zafiyet taraması: {e}", flush=True)
+        return
+    try:
+        from . import shield
+
+        shield.auto("zamanlayıcı")
+    except Exception as e:
+        print(f"[zamanlayıcı] eBPF kalkan: {e}", flush=True)
 
 
 def _register(run: dict) -> None:

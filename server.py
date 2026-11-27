@@ -27,7 +27,7 @@ from unixai.env import ROOT, env, load_env
 load_env()
 
 from unixai import (a2a, agent, live, oplog, tracing, analyzer, audit, auth, collector, connection, demo, diagnostics, genai, inventory,  # noqa: E402
-                    logger, mcp_hub, morpheus, notify, prompts, runs, satellite, settings, usage)
+                    logger, mcp_hub, morpheus, notify, prompts, runs, satellite, settings, shield, usage)
 from unixai.errors import ApiError  # noqa: E402
 
 PORT = int(env("PORT", "3000") or 3000)
@@ -35,7 +35,7 @@ HOST = env("HOST", "0.0.0.0")
 PUBLIC_DIR = (ROOT / "public").resolve()
 USER_HEADER = env("USER_HEADER").lower()
 PUBLIC_ROUTES = {"POST /api/auth/login", "POST /api/auth/logout", "GET /api/auth/me", "GET /api/health"}
-ADMIN_RE = re.compile(r"^/api/(limits|prompts|connection|settings|servers|runs|integrations|mcp|agent/settings)(/|$)")
+ADMIN_RE = re.compile(r"^/api/(limits|prompts|connection|settings|servers|runs|integrations|mcp|agent/settings|shields)(/|$)")
 # Servisler arası erişim (MCP sunucusu, otomasyon): Authorization: Bearer <UNIXAI_API_TOKEN> (virgülle birden fazla, ≥16 karakter)
 API_TOKENS = [t.strip() for t in env("UNIXAI_API_TOKEN").split(",") if len(t.strip()) >= 16]
 # X-Forwarded-For yalnızca bu adreslerden gelirse dikkate alınır (önündeki nginx/haproxy); yoksa istemci IP'si taklit edilebilir
@@ -125,7 +125,7 @@ def chat_context(ctx):
 
 def health(deep: bool) -> dict:
     out = {"status": "ok", "mode": mode(), "auth": auth.status(), "genai": genai.status(), "scheduler": runs.scheduler_status(),
-           "servers": len(inventory.list_servers()), "morpheus": morpheus.status(), "satellite": satellite.status(), "notify": {"channels": notify.channels()},
+           "servers": len(inventory.list_servers()), "morpheus": morpheus.status(), "satellite": satellite.status(), "shield": shield.summary(), "notify": {"channels": notify.channels()},
            "agent": {"mode": agent.settings()["mode"], "detected": agent.settings().get("detected"), "connections": len(mcp_hub.connections_view())}}
     if deep and mode() == "genai":
         try:
@@ -519,6 +519,18 @@ class Handler(BaseHTTPRequestHandler):
             return j(200, satellite.bags())
         if route == "POST /api/vulns/scan":
             return j(200, satellite.scan_bags(who["user"], verify=body.get("verify") is not False))
+        # ---- eBPF kalkan: yama gelene kadar geçici kernel koruması ----
+        if route == "GET /api/integrations/shield":
+            return j(200, shield.get_cfg())
+        if route == "POST /api/integrations/shield":
+            return j(200, shield.save_cfg(body, who["user"]))
+        if route == "GET /api/shields":
+            return j(200, shield.list_shields(qs.get("status") or None, qs.get("server") or None))
+        if route == "POST /api/shields":
+            return j(201, shield.generate(str(body.get("server") or ""), body.get("advisory"), who["user"], body.get("mode"),
+                                          body.get("ai") if isinstance(body.get("ai"), bool) else None))
+        if route == "POST /api/shields/auto":
+            return j(200, shield.auto(who["user"]))
         if route == "GET /api/pixel/status":
             from unixai import pixel
 
@@ -641,6 +653,28 @@ class Handler(BaseHTTPRequestHandler):
                 return j(201, satellite.send_bag(key, body.get("severities"), who["user"], body.get("advisories")))
             b = satellite.bag(key)
             return j(200, b) if b else j(404, {"error": "Bu sunucu için zafiyet torbası yok; Zafiyet Torbası ekranından tarayın"})
+        m = re.match(r"^/api/shields/([0-9a-f]{8,16})(?:/(deploy|remove|mark|script))?$", path)
+        if m:
+            sid, act = m.group(1), m.group(2)
+            if method == "GET" and act is None:
+                sh = shield.get(sid)
+                return j(200, sh) if sh else j(404, {"error": "Kalkan bulunamadı"})
+            if method == "GET" and act == "script":
+                sh = shield.get(sid)
+                if not sh:
+                    return j(404, {"error": "Kalkan bulunamadı"})
+                return j(200, {"script": sh["removeScript"] if qs.get("what") == "remove" else sh["applyScript"]})
+            if method == "POST" and act is None:
+                return j(200, shield.update(sid, body, who["user"]))
+            if method == "POST" and act == "deploy":
+                return j(200, shield.deploy(sid, who["user"], body.get("mode")))
+            if method == "POST" and act == "remove":
+                return j(200, shield.remove(sid, who["user"]))
+            if method == "POST" and act == "mark":
+                return j(200, shield.mark(sid, str(body.get("status") or ""), who["user"]))
+            if method == "DELETE" and act is None:
+                shield.delete(sid)
+                return j(200, {"ok": True})
         m = re.match(r"^/api/errata/([^/]+)$", path)
         if method == "GET" and m:
             return j(200, satellite.erratum(unquote(m.group(1)), qs.get("server") or None, qs.get("refresh") == "1"))

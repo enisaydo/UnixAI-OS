@@ -41,6 +41,7 @@
       <a href="#/ask" data-route="ask"><svg class="i" data-icon="chat"></svg>Trinity Ajanı</a>
       <a href="#/cve" data-route="cve"><svg class="i" data-icon="shield"></svg>CVE Takibi</a>
       <a href="#/vulns" data-route="vulns"><svg class="i" data-icon="alert"></svg>Zafiyet Torbası</a>
+      <a href="#/shield" data-route="shield"><svg class="i" data-icon="shield"></svg>eBPF Kalkan<span class="badge" id="shieldBadge" hidden></span></a>
       <a href="#/report" data-route="report"><svg class="i" data-icon="chart"></svg>Yönetim Raporu</a>
       <div class="nav-group">Yönetim</div>
       <a href="#/a2a" data-route="a2a"><svg class="i" data-icon="bolt"></svg>MorpheusAI<span class="badge" id="apprBadge" hidden></span></a>
@@ -394,6 +395,62 @@
           </div>
         </div>
         <div id="vbBody"></div>
+      </section>
+
+      <!-- ---------- eBPF KALKAN ---------- -->
+      <section class="view" data-view="shield">
+        <div class="page-head">
+          <div><h1>eBPF Kalkan</h1><p>Yaması henüz uygulanmamış zafiyetler için <b>uygulamayı güncellemeden</b> sömürü yolunu kernel seviyesinde kesen geçici koruma
+            (virtual patching). Her kalkan sunucuya özeldir: ön kontrol ile kernel yetenekleri (BPF LSM, kprobe override, Tetragon) ve zafiyetli paketin çalışan süreçleri
+            okunur, Tetragon politikası / sysctl / modül engeli / kpatch üretilir. Uygulama MorpheusAI playbook'u ile <b>onayınızdan sonra</b> yapılır;
+            yama uygulanınca kalkan kaldırılır.</p></div>
+          <div class="toolbar">
+            <span class="muted sm" id="shInfo"></span>
+            <button class="btn" id="shAuto" title="Ayardaki önem derecelerindeki açık errata'lar için şimdi kalkan üret"><svg class="i" data-icon="sparkles"></svg>Torbadan otomatik üret</button>
+            <button class="btn primary" id="shNew"><svg class="i" data-icon="plus"></svg>Yeni kalkan</button>
+          </div>
+        </div>
+        <div id="shBody"></div>
+        <details class="card mt" id="shCfgCard">
+          <summary class="card-head"><h3><svg class="i" data-icon="sliders"></svg>Kalkan ayarları</h3><span class="muted sm" id="shCfgInfo"></span></summary>
+          <form id="shCfgForm" class="form">
+            <div class="grid-2">
+              <label>Otomatik kalkan
+                <select class="input" name="auto">
+                  <option value="off">Kapalı — yalnızca elle</option>
+                  <option value="draft">Taslak üret (günlük zafiyet taramasından sonra)</option>
+                  <option value="deploy">Üret ve onaya gönder (MorpheusAI)</option>
+                </select>
+                <small>Hiçbir modda onaysız uygulama yapılmaz; "gönder" yalnızca playbook'u onay kuyruğuna koyar.</small></label>
+              <label>Varsayılan mod
+                <select class="input" name="defaultMode">
+                  <option value="audit">audit — önce yalnızca olay üret (önerilen)</option>
+                  <option value="enforce">enforce — doğrudan engelle</option>
+                </select>
+                <small>audit modunda Tetragon olayları <code>tetra getevents -o compact</code> ile izlenir, sonra enforce'a geçilir.</small></label>
+              <div class="form"><span class="sm">Otomatik üretimde önem derecesi</span>
+                <div class="toolbar">
+                  <label class="check sm"><input type="checkbox" name="sev" value="Critical" /> Critical</label>
+                  <label class="check sm"><input type="checkbox" name="sev" value="Important" /> Important</label>
+                  <label class="check sm"><input type="checkbox" name="sev" value="Moderate" /> Moderate</label>
+                  <label class="check sm"><input type="checkbox" name="sev" value="Low" /> Low</label>
+                </div>
+                <label class="check"><input type="checkbox" name="autoRemove" /> Yama uygulanınca kaldırma playbook'unu otomatik iste</label>
+                <label class="check"><input type="checkbox" name="useAi" /> GenAI ile sınıflandırmayı iyileştir (model yalnızca katalogdaki şablonları ve sunucuda bulunan süreçleri seçebilir)</label>
+              </div>
+              <label>Dış bağlantı engelinde ek izinli ağlar (IPv4 CIDR)
+                <textarea class="input mono" name="allowCidrs" rows="3" placeholder="ör. 100.64.0.0/10"></textarea>
+                <small>127/8, 10/8, 172.16/12, 192.168/16 her zaman izinli.</small></label>
+              <label>Tetragon paket adresi (kurum içi ayna)
+                <input class="input mono" name="tetragonUrl" placeholder="https://repo.kurum.local/tetragon-v1.2.1-amd64.tar.gz" />
+                <small>Sunucuda Tetragon yoksa playbook önce bu paketi kurar; boşsa kurulu olması beklenir.</small></label>
+              <label>Politika dizini<input class="input mono" name="policyDir" />
+                <small>Tetragon açılışta bu dizindeki politikaları yükler (kalıcı).</small></label>
+              <label>Tur başına en fazla kalkan<input class="input" name="maxPerRun" type="number" min="1" max="100" /></label>
+            </div>
+            <div class="toolbar"><button class="btn primary" type="submit">Kaydet</button></div>
+          </form>
+        </details>
       </section>
 
       <!-- ---------- YÖNETİM RAPORU ---------- -->

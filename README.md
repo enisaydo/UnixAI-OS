@@ -33,6 +33,7 @@ Merkez sunucu ──ssh (root, anahtar, salt-okunur komutlar)──▶ RHEL hede
 python3 server.py              # → http://localhost:3000
 python3 scripts/smoke_test.py  # sahte TMS/GPT gateway + sahte ssh ile uçtan uca testler
 python3 scripts/satellite_test.py  # sahte Satellite (HTTPS) + sahte MorpheusAI ile CVE etki analizi ve zafiyet torbası testi
+python3 scripts/shield_test.py     # sahte ssh + sahte MorpheusAI ile eBPF kalkanı (virtual patching) uçtan uca testi
 python3 scripts/notify_test.py     # sahte Teams/Slack webhook + sahte SMTP ile bildirim testi
 ```
 
@@ -136,6 +137,37 @@ CVE'leri tutar. *Tüm filoyu tara* (veya tek sunucuda *Yeniden tara*):
   (*İçeriği yenile* ile zorlanır). API: `GET /api/errata/RHSA-…?server=…`; ajan aracı `unixai_vuln_bag` → `advisory`.
 
 Torbalar `data/vuln_bags.json`'da. Ajan ve MCP istemcileri `unixai_vuln_bag` aracıyla okur (server boşsa filo özeti).
+
+## eBPF Kalkan — yama gelene kadar kernel seviyesinde geçici koruma
+
+Paket güncellemesi hemen uygulanamıyorsa (bakım penceresi, content view'de yama yok, uygulama yeniden başlatılamıyor)
+Trinity, zafiyet torbasındaki errata için **uygulamaya dokunmadan** açığın sömürü yolunu kernel'de kesen, sunucuya özel bir kalkan üretir.
+
+```
+Zafiyet torbası (RHSA) ─▶ ön kontrol (SSH, salt-okunur) ─▶ sınıflandırma (kurallar + isteğe bağlı GenAI) ─▶ politika
+   ─▶ MorpheusAI playbook ─▶ İNSAN ONAYI ─▶ AAP (audit → enforce) ─▶ yama gelince torbadan düşer ─▶ kaldırma playbook'u
+```
+
+| Zafiyet | Üretilen önlem |
+|---|---|
+| Ağ servisinde kod çalıştırma / bellek bozulması | Tetragon: servis süreci shell / yorumlayıcı / curl-wget başlatamaz |
+| Dizin aşımı / dosya okuma | Tetragon: servis /etc/shadow, sudoers, SSH anahtarlarını açamaz |
+| SSRF / JNDI (Log4Shell türü) | Tetragon: servis kurum dışına TCP bağlantısı açamaz (izinli CIDR'ler ayarlanabilir) |
+| setuid binary'de yetki yükseltme | Tetragon: root dışındakiler binary'yi çalıştıramaz (+ isteğe bağlı `chmod u-s`) |
+| Kernel (nf_tables, io_uring, userfaultfd, AF_PACKET, SCTP…) | sysctl (user namespace, io_uring…), modül engeli, syscall/soket engeli, **kpatch** (canlı kernel yaması) |
+| Bilinen CVE'ler | Red Hat geçici önlemi (ör. CVE-2024-6387 → `LoginGraceTime 0`) |
+
+- **Sunucuya göre eylem:** BPF LSM etkinse (`lsm=…,bpf`) ve Tetragon ≥ 1.2 ise `lsmhooks` + Override → çağrı `-EPERM` ile reddedilir, servis çalışmaya devam eder.
+  Yoksa `CONFIG_BPF_KPROBE_OVERRIDE` ile syscall seviyesinde Override; o da yoksa ihlal eden süreç Sigkill ile sonlandırılır.
+- **audit / enforce:** varsayılan audit — Tetragon yalnızca olay üretir (`tetra getevents -o compact`); meşru kullanım görülmezse enforce ile yeniden uygulanır.
+- **Güvence:** ön kontrol salt-okunurdur; kalkan önce taslaktır; sunucuya yalnızca MorpheusAI playbook'u onaylanınca uygulanır
+  (MorpheusAI yoksa betik indirilip elle uygulanır ve "Elle uyguladım" işaretlenir). GenAI yalnızca katalogdaki şablonları ve sunucuda gerçekten çalışan süreçleri seçebilir.
+- **Otomatik:** *eBPF Kalkan → Kalkan ayarları* → günlük zafiyet taramasından sonra Critical/Important errata'lar için taslak üret veya onaya gönder;
+  yama uygulanınca kaldırma playbook'unu otomatik iste.
+- **Önkoşul (hedefte):** Tetragon (RHEL deposunda yok; kurum içi aynadaki tarball adresi ayarlara girilirse playbook kurar), BTF (`/sys/kernel/btf/vmlinux`, RHEL 8.2+ / 9).
+  kpatch için BaseOS deposunda `kpatch-patch-*` paketleri.
+- API: `GET/POST /api/shields`, `GET/POST /api/shields/:id`, `POST /api/shields/:id/(deploy|remove|mark)`, `POST /api/shields/auto`, `GET/POST /api/integrations/shield`.
+  Ajan/MCP aracı: `unixai_ebpf_shield` (taslak üretir, sunucuyu değiştirmez). Kayıtlar `data/shields.json`, işlem logu `logs/kalkan/`.
 
 ## Ajan ve MCP (birbiriyle konuşan iki ajan)
 

@@ -120,6 +120,25 @@ def vuln_bag(a, ctx):
         "errata": [{k: e.get(k) for k in keep} for e in b.get("errata", [])][:300], "recentlyClosed": b.get("closed", [])[:20]}
 
 
+def ebpf_shield(a, ctx):
+    from . import shield
+
+    if a.get("server") and a.get("advisory"):
+        sh = shield.generate(a["server"], a["advisory"], ctx.get("user"), a.get("mode"))
+    elif a.get("id"):
+        sh = shield.get(a["id"])
+        if not sh:
+            return {"error": "Kalkan bulunamadı"}
+    else:
+        lst = shield.list_shields(key=a.get("server") or None)
+        return {"counts": lst["counts"], "items": lst["items"][:100], "auto": lst["config"]["auto"],
+                "hint": "Yeni kalkan için server + advisory verin (zafiyet torbasındaki açık bir RHSA). Uygulama yalnızca insan onayıyla (eBPF Kalkan ekranı → MorpheusAI)."}
+    return {k: sh.get(k) for k in ("id", "key", "advisory", "severity", "cves", "status", "statusLabel", "mode", "kind", "classes", "notes", "capabilities")} | {
+        "classification": {k: sh["classification"].get(k) for k in ("binaries", "setuid", "source", "ai")},
+        "mitigations": [{k: m.get(k) for k in ("id", "engine", "title", "why", "risk", "enabled", "action", "path", "content")} for m in sh["mitigations"]],
+        "hint": "Taslak üretildi; sunucuda hiçbir şey değişmedi. Uygulamak için Trinity → eBPF Kalkan → Uygula (MorpheusAI playbook → onay → AAP)."}
+
+
 def list_remediations(a, _ctx):
     return {"items": morpheus.list_records(a.get("server"))}
 
@@ -217,6 +236,15 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {"server": _s("Sunucu adı (boşsa filo özeti)"),
                                                       "refresh": {"type": "boolean", "description": "Sunucuyu şimdi yeniden tara (varsayılan: son tarama)"},
                                                       "advisory": _s("Errata numarası: içeriği ve çözümü için (opsiyonel)")}}},
+    {"name": "unixai_ebpf_shield", "readonly": True, "handler": ebpf_shield,
+     "description": "eBPF KALKAN (virtual patching): yaması henüz uygulanmamış bir errata için, uygulamayı güncellemeden açığın sömürü yolunu kernel "
+                    "seviyesinde kesen sunucuya özel geçici koruma üretir: Tetragon TracingPolicy (servisin shell başlatması, hassas dosya okuması, "
+                    "dışarı bağlanması, setuid binary, tehlikeli syscall/soket), sysctl, modül engeli, kpatch (canlı kernel yaması), Red Hat geçici önlemi. "
+                    "Önce SSH ile salt-okunur ön kontrol yapar (kernel, BPF LSM, Tetragon, çalışan/dinleyen süreçler). server + advisory → TASLAK üretir; "
+                    "id → kalkan ayrıntısı; parametresiz → kalkan listesi. Sunucuda hiçbir şey değiştirmez; uygulama insan onayıyla yapılır.",
+     "inputSchema": {"type": "object", "properties": {"server": _s("Sunucu (zafiyet torbası anahtarı)"), "advisory": _s("Errata, ör. RHSA-2024:1234"),
+                                                      "mode": _s("audit (yalnızca izle) veya enforce (engelle)", enum=["audit", "enforce"]),
+                                                      "id": _s("Mevcut kalkan numarası")}}},
     {"name": "unixai_list_remediations", "readonly": True, "handler": list_remediations,
      "description": "MorpheusAI'ye gönderilen düzeltmeler ve güncel durumları.",
      "inputSchema": {"type": "object", "properties": {"server": _s("Sunucu adı filtresi")}}},

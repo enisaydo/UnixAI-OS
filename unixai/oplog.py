@@ -11,6 +11,7 @@
   genai          TMS token + GPT çağrıları
   morpheus       MorpheusAI köprüsü (bulgu gönderimi, onay aktarımı, durum)
   satellite      Red Hat Satellite API çağrıları ve CVE etki analizleri
+  kalkan         eBPF kalkanı: üretim, gönderim, yama sonrası kaldırma
   bildirim       Teams / Slack / webhook / e-posta bildirimleri (alıcı, sonuç; webhook adresi yazılmaz)
   mcp-istemci    bağlı MCP sunucularına giden çağrılar
   mcp-sunucu     /mcp'ye gelen çağrılar
@@ -46,6 +47,7 @@ CATEGORIES = {
     "genai": "GenAI (TMS + GPT) çağrıları",
     "morpheus": "MorpheusAI köprüsü",
     "satellite": "Red Hat Satellite (CVE etki analizi)",
+    "kalkan": "eBPF kalkanı (geçici kernel koruması)",
     "bildirim": "Bildirimler (Teams / Slack / e-posta)",
     "mcp-istemci": "Giden MCP çağrıları",
     "mcp-sunucu": "Gelen MCP çağrıları (/mcp)",

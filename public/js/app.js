@@ -72,7 +72,7 @@ const pctCell = (v, warn, crit) =>
 /* ================================================================== */
 /*  Router                                                             */
 /* ================================================================== */
-const ROUTES = ["dashboard", "server", "runs", "collected", "ask", "cve", "vulns", "report", "a2a", "agent", "servers", "usage", "logs", "audit", "oplogs", "settings"];
+const ROUTES = ["dashboard", "server", "runs", "collected", "ask", "cve", "vulns", "shield", "report", "a2a", "agent", "servers", "usage", "logs", "audit", "oplogs", "settings"];
 
 function route() {
   const [name, ...rest] = location.hash.replace(/^#\/?/, "").split("/");
@@ -84,6 +84,7 @@ function route() {
   if (r === "dashboard") { loadOverview(); refreshApprovals(); loadSecCard(); }
   if (r === "cve") loadCvePage(arg);
   if (r === "vulns") loadVulnsPage(arg);
+  if (r === "shield") loadShieldPage(arg);
   if (r === "report") loadReport();
   if (r === "server" && rest[0]) {
     if (rest[1]) State.sd.tab = rest[1];
@@ -1301,6 +1302,7 @@ async function checkHealth() {
     const h = await Api.health();
     State.health = h;
     renderNavFoot();
+    shieldBadge(h.shield?.counts);
     const g = h.genai;
     setChip($("#aiChip"), h.mode === "demo" ? "warn" : "ok", h.mode === "demo" ? "AI · demo" : `AI · ${g.model || "GPT"}`,
       h.mode === "genai" ? `Token: ${g.tokenHost} · Chat: ${g.chatHost}` : "GenAI bağlantısı tanımlı değil — Ayarlar");
@@ -1323,7 +1325,7 @@ function toggleTheme() {
 
 const PAGES = [
   ["dashboard", "Genel Bakış", "dashboard"], ["runs", "Toplama & Analiz", "refresh"], ["collected", "Gelen Loglar", "logs"],
-  ["ask", "Trinity Ajanı", "chat"], ["a2a", "MorpheusAI (ajanlar arası)", "bolt"], ["agent", "Ajan & MCP", "sparkles"], ["servers", "Sunucular", "servers"], ["usage", "Token Kullanımı", "chart"],
+  ["ask", "Trinity Ajanı", "chat"], ["shield", "eBPF Kalkan", "shield"], ["a2a", "MorpheusAI (ajanlar arası)", "bolt"], ["agent", "Ajan & MCP", "sparkles"], ["servers", "Sunucular", "servers"], ["usage", "Token Kullanımı", "chart"],
   ["logs", "AI Logları", "file"], ["audit", "İşlem Kayıtları", "list"], ["oplogs", "Log Dosyaları", "file"], ["settings", "Ayarlar", "sliders"],
 ];
 const Palette = { items: [], sel: 0 };
@@ -2221,6 +2223,8 @@ async function erratumModal(adv, server, refresh = false) {
       ${steps}
       ${canSend ? `<div class="toolbar"><button class="btn sm primary" data-er-send>${icon("bolt", "i i-xs")}Bu errata için MorpheusAI playbook'u üret</button>
         <span class="muted sm">onayınızdan sonra AAP'de çalışır</span></div>` : ""}
+      <div class="toolbar"><button class="btn sm" data-er-shield>${icon("shield", "i i-xs")}Yama gelene kadar eBPF kalkanı üret</button>
+        <span class="muted sm">uygulamayı güncellemeden açığın sömürü yolunu kernel'de keser (taslak; sunucuda değişiklik yapmaz)</span></div>
     </div>` : ""}
     ${block("Özet", para(d.summary))}
     ${block("Zafiyetin içeriği (Red Hat açıklaması)", para(d.description) || `<p class="muted">Açıklama yok.</p>`)}
@@ -2237,6 +2241,17 @@ async function erratumModal(adv, server, refresh = false) {
     if (cp) return copyText(cmds[+cp.dataset.erCopy]);
     if (e.target.closest("[data-er-close]")) return closeModal();
     if (e.target.closest("[data-er-refresh]")) return erratumModal(adv, server, true);
+    const shb = e.target.closest("[data-er-shield]");
+    if (shb) {
+      shb.disabled = true;
+      shb.innerHTML = `${icon("shield", "i i-xs")}Ön kontrol ve politika üretimi…`;
+      try {
+        const sh = await Api.shieldGenerate(h.key, adv);
+        closeModal();
+        location.hash = `#/shield/${sh.id}`;
+      } catch (err) { toast(err.message, true); shb.disabled = false; shb.innerHTML = `${icon("shield", "i i-xs")}Yama gelene kadar eBPF kalkanı üret`; }
+      return;
+    }
     const sd = e.target.closest("[data-er-send]");
     if (!sd) return;
     sd.disabled = true;
@@ -2247,6 +2262,251 @@ async function erratumModal(adv, server, refresh = false) {
       closeModal();
     } catch (err) { toast(err.message, true); sd.disabled = false; }
   };
+}
+
+/* ================================================================== */
+/*  eBPF Kalkan (yama gelene kadar geçici kernel koruması)             */
+/* ================================================================== */
+State.sh = { list: null, cur: null, cfg: null };
+const SH_CLS = { draft: "", sent: "blue", active: "green", retire_pending: "gold", removing: "blue", retired: "" };
+const SH_KIND = { kernel: "Kernel", service: "Ağ servisi", library: "Kütüphane (servislerde yüklü)", setuid: "setuid binary", "library-idle": "Kütüphane (kullanan yok)", unknown: "Belirsiz" };
+const SH_ENGINE = { tetragon: "Tetragon (eBPF)", sysctl: "sysctl", modprobe: "modprobe", kpatch: "kpatch (canlı yama)", config: "yapılandırma", shell: "komut" };
+const shTag = (s) => `<span class="label ${SH_CLS[s.status] || ""}">${esc(s.statusLabel)}</span>`;
+const shMode = (m) => m === "enforce" ? `<span class="label red">enforce</span>` : `<span class="label">audit</span>`;
+
+function shieldBadge(counts) {
+  const b = $("#shieldBadge");
+  if (!b || !counts) return;
+  const n = counts.retire_pending || 0;
+  b.textContent = n;
+  b.hidden = !n;
+  b.title = n ? `${n} kalkanın yaması geldi; kaldırılmalı` : "";
+}
+
+async function loadShieldPage(arg) {
+  loadShieldCfg();
+  if (arg) return loadShield(arg);
+  if (!State.sh.list) $("#shBody").innerHTML = `<div class="card">${loadingView("Yükleniyor…")}</div>`;
+  else renderShields();
+  try { State.sh.list = await Api.shields(); renderShields(); }
+  catch (e) { $("#shBody").innerHTML = `<div class="card">${errorView(e)}</div>`; }
+}
+
+function renderShields() {
+  const l = State.sh.list, c = l.counts;
+  shieldBadge(c);
+  $("#shInfo").textContent = `otomatik: ${{ off: "kapalı", draft: "taslak", deploy: "onaya gönder" }[l.config.auto]} · varsayılan ${l.config.defaultMode}`;
+  const k = (label, val, sub, cls = "") => `<div class="kpi ${cls}"><div class="k-label">${label}</div><div class="k-val">${val}</div><div class="k-sub">${sub}</div></div>`;
+  if (!l.items.length) {
+    $("#shBody").innerHTML = `<div class="card"><div class="empty"><div class="empty-ill">${icon("shield")}</div><h4>Henüz kalkan yok</h4>
+      <p>Zafiyet Torbası'nda bir sunucunun errata'sına tıklayın → <b>Yama gelene kadar eBPF kalkanı üret</b>; ya da <b>Yeni kalkan</b> / <b>Torbadan otomatik üret</b>.
+      Trinity sunucuyu salt-okunur kontrol eder (kernel, BPF LSM, Tetragon, zafiyetli paketin çalışan süreçleri) ve ona özel politika hazırlar.</p></div></div>`;
+    return;
+  }
+  $("#shBody").innerHTML = `<div class="card">
+    <div class="sec-kpis">
+      ${k("Etkin", fmtNum(c.active), "sunucuda koruyan kalkan")}
+      ${k("Onay bekliyor", fmtNum(c.sent + c.removing), "MorpheusAI playbook'u")}
+      ${k("Kaldırılmalı", fmtNum(c.retire_pending), "yama uygulandı", c.retire_pending ? "kpi-p1" : "")}
+      ${k("Taslak", fmtNum(c.draft), `${fmtNum(c.retired)} kaldırılmış`)}
+    </div>
+    <div class="table-wrap"><table class="table"><thead><tr><th>Sunucu</th><th>Errata / CVE</th><th>Önem</th><th>Tür</th><th>Önlemler</th><th>Mod</th><th>Durum</th><th>Güncelleme</th></tr></thead><tbody>
+      ${l.items.map((s) => `<tr class="clickable" data-href="#/shield/${esc(s.id)}">
+        <td><b>${esc(s.key)}</b>${s.auto ? `<div class="muted sm">otomatik</div>` : ""}</td>
+        <td class="mono sm">${esc(s.advisory)}<div class="muted">${(s.cves || []).slice(0, 3).map(esc).join(", ")}${(s.cves || []).length > 3 ? " …" : ""}</div></td>
+        <td>${errataSevTag(s.severity)}</td>
+        <td class="sm">${esc(SH_KIND[s.kind] || s.kind)}</td>
+        <td class="sm">${s.mitigations.filter((m) => m.enabled).map((m) => `<div>${esc(m.title)}</div>`).join("") || `<span class="muted">uygun önlem yok</span>`}</td>
+        <td>${shMode(s.mode)}</td><td>${shTag(s)}</td><td class="sm">${esc(ago(s.updatedAt))}</td></tr>`).join("")}
+    </tbody></table></div></div>`;
+}
+
+async function loadShield(id) {
+  $("#shBody").innerHTML = `<div class="card">${loadingView("Kalkan okunuyor…")}</div>`;
+  try { State.sh.cur = await Api.shield(id); renderShield(); }
+  catch (e) { $("#shBody").innerHTML = `<div class="card">${errorView(e)}</div>`; }
+}
+
+function renderShield() {
+  const s = State.sh.cur, p = s.preflight || {}, cls = s.classification, cap = s.capabilities, draft = s.status === "draft";
+  const yes = (v) => v ? `<span class="status-ok">var</span>` : `<span class="muted">yok</span>`;
+  const remLink = (d, label) => d ? `<span class="label blue">${esc(label)} · ${esc(d.status || "gönderildi")}</span> ${d.url ? `<a class="btn sm link" href="${esc(d.url)}" target="_blank" rel="noopener">Playbook</a>` : ""}` : "";
+  const ms = s.mitigations;
+  const willApply = (m) => m.enabled && (s.mode === "enforce" || m.auditable);
+  const engineNote = !p.ok ? "" : cap.lsm ? "Engelleme <b>BPF LSM</b> ile yapılır: çağrı -EPERM ile reddedilir, süreç çalışmaya devam eder."
+    : cap.override ? "BPF LSM yok; engelleme <b>kprobe override</b> ile syscall seviyesinde (-EPERM)."
+    : "BPF LSM ve kprobe override yok; enforce modunda ihlal eden süreç <b>sonlandırılır (Sigkill)</b>.";
+  const tet = p.tetragon || {};
+  $("#shBody").innerHTML = `<div class="card">
+    <div class="card-head"><h3>${icon("shield")}<a href="#/shield">eBPF Kalkan</a> / ${esc(s.key)} · <span class="mono">${esc(s.advisory)}</span> ${errataSevTag(s.severity)} ${shTag(s)}</h3>
+      <div class="toolbar">
+        <button class="btn sm" data-sh-script="apply">${icon("download", "i i-xs")}Uygulama betiği</button>
+        <button class="btn sm" data-sh-script="remove">${icon("download", "i i-xs")}Kaldırma betiği</button>
+        ${draft ? `<button class="btn sm" data-sh-regen>${icon("refresh", "i i-xs")}Yeniden üret</button>` : ""}
+        ${draft || s.status === "retired" ? `<button class="btn sm link" data-sh-del>Sil</button>` : ""}</div></div>
+    <div class="muted sm">${esc(s.title || "")} · ${(s.cves || []).map((c) => `<a class="mono" href="#/cve/${encodeURIComponent(c)}">${esc(c)}</a>`).join(", ")}
+      · üretildi ${esc(fmtTime(s.createdAt))}${s.by ? ` · ${esc(s.by)}` : ""} · kaynak: ${cls.source === "rules+genai" ? "kurallar + GenAI" : "kurallar"}</div>
+    ${(s.notes || []).map((n) => `<div class="alert warn mt-s">${esc(n)}</div>`).join("")}
+    ${s.patched ? `<div class="alert ${s.status === "retired" ? "" : "warn"} mt-s"><b>Yama uygulandı</b> (${esc(fmtTime(s.patched.at))}): errata sunucunun zafiyet torbasından düştü; geçici kalkan ${s.status === "retired" ? "kaldırıldı." : "kaldırılmalı."}</div>` : ""}
+
+    <div class="sh-grid mt">
+      <div class="sh-box"><div class="sub-h">Zafiyet ve hedef</div>
+        <div class="er-facts"><span>Tür: <b>${esc(SH_KIND[cls.kind] || cls.kind)}</b></span>
+          <span>Sınıf: ${cls.classes.map((c) => `<span class="label">${esc(s.classLabels[c] || c)}</span>`).join(" ") || "—"}</span></div>
+        ${cls.ai?.rationale ? `<p class="sm mt-s">${esc(cls.ai.rationale)}</p>` : ""}
+        ${cls.binaries.length ? `<ul class="er-list mt-s">${cls.binaries.map((b) => `<li><span class="mono">${esc(b.path)}</span> <span class="muted sm">— ${esc(b.why)}</span></li>`).join("")}</ul>` : ""}
+        ${cls.setuid?.length ? `<div class="sm mt-s">setuid: <span class="mono">${cls.setuid.map(esc).join(", ")}</span></div>` : ""}
+        <div class="muted sm mt-s">Paketler: <span class="mono">${(s.packages || []).map(esc).join(", ") || "—"}</span></div></div>
+      <div class="sh-box"><div class="sub-h">Sunucu ön kontrolü ${p.at ? `<span class="muted sm">· ${esc(ago(p.at))}</span>` : ""}</div>
+        ${p.ok ? `<div class="er-facts"><span>Kernel <span class="mono">${esc(p.kernel)}</span></span><span>BTF ${yes(p.btf)}</span><span>BPF LSM ${yes(p.bpfLsm)}</span>
+          <span>kprobe override ${yes(p.override)}</span>
+          <span>Tetragon ${tet.active ? `<span class="status-ok">çalışıyor</span>` : tet.installed ? `<span class="status-warn">kurulu, çalışmıyor</span>` : `<span class="status-err">kurulu değil</span>`}${tet.version ? ` <span class="mono">v${esc(tet.version)}</span>` : ""}</span></div>
+          <p class="sm mt-s">${engineNote}${!p.btf ? ` <b class="status-err">BTF yok: Tetragon bu kernel'de çalışmaz.</b>` : ""}</p>
+          ${p.kpatch?.loaded?.length ? `<div class="muted sm">Yüklü kpatch: <span class="mono">${p.kpatch.loaded.map(esc).join(", ")}</span></div>` : ""}`
+          : `<div class="alert warn">${esc(p.error || "Ön kontrol yapılamadı")}</div>`}</div>
+    </div>
+
+    <div class="card-head mt"><div class="sub-h">Önlemler ${draft ? `<span class="muted sm">— uygulanacakları seçin</span>` : ""}</div>
+      <div class="toolbar"><span class="muted sm">Mod</span>
+        <div class="seg">${["audit", "enforce"].map((m) => `<button data-sh-mode="${m}" class="${s.mode === m ? "on" : ""}" ${draft ? "" : "disabled"}>${m === "audit" ? "audit · izle" : "enforce · engelle"}</button>`).join("")}</div></div></div>
+    ${ms.length ? ms.map((m, i) => `<div class="sh-mit ${m.enabled ? "" : "off"}">
+      <div class="sh-mit-h"><label class="check"><input type="checkbox" data-sh-mit="${esc(m.id)}" ${m.enabled ? "checked" : ""} ${draft ? "" : "disabled"} />
+        <b>${esc(m.title)}</b></label>
+        <span><span class="label">${esc(SH_ENGINE[m.engine] || m.engine)}</span>${m.action ? ` <span class="label">${s.mode === "enforce" ? esc(m.action) : "Post (olay)"}</span>` : ""}
+          ${m.enabled && !willApply(m) ? `<span class="label gold" title="audit modunda yalnızca Tetragon politikaları uygulanır">yalnızca enforce</span>` : ""}</span></div>
+      <div class="sm">${esc(m.why)}</div>
+      ${m.risk ? `<div class="sm muted"><b>Yan etki:</b> ${esc(m.risk)}</div>` : ""}
+      ${m.content ? `<details><summary class="muted sm">${esc(m.path || "içerik")}</summary><div class="er-step-h"><span></span><button class="btn link sm" data-sh-copy="${i}">Kopyala</button></div>
+        <pre class="code-block">${esc(m.content)}</pre></details>` : ""}
+      ${m.engine === "shell" ? `<pre class="code-block">${esc((m.apply || []).join("\n"))}</pre>` : ""}
+      ${m.engine === "kpatch" && m.advisories?.length ? `<pre class="code-block">${esc(m.advisories.map((a) => `dnf -y update --advisory=${a}`).join("\n"))}</pre>` : ""}
+    </div>`).join("") : `<p class="muted">Bu zafiyet için güvenli bir kernel seviyesi kesim üretilemedi; notlara bakın.</p>`}
+
+    <div class="vb-send mt">
+      ${draft ? `<button class="btn primary" data-sh-deploy ${ms.some(willApply) ? "" : "disabled"}>${icon("bolt", "i i-xs")}Uygula (${esc(s.mode)}) — MorpheusAI playbook'u, onayınızdan sonra AAP</button>
+        <button class="btn" data-sh-mark="active">Elle uyguladım</button>` : ""}
+      ${s.status === "sent" ? `<button class="btn" data-sh-mark="active">Uygulandı olarak işaretle</button>` : ""}
+      ${["active", "retire_pending", "sent"].includes(s.status) ? `<button class="btn ${s.status === "retire_pending" ? "primary" : ""}" data-sh-remove>${icon("refresh", "i i-xs")}Kalkanı kaldır (MorpheusAI)</button>
+        <button class="btn" data-sh-mark="retired">Elle kaldırdım</button>` : ""}
+      ${remLink(s.deploy, `Uygulama ${s.deploy?.mode || ""}`)} ${remLink(s.removal, "Kaldırma")}
+    </div>
+    ${s.mode === "audit" && draft ? `<p class="muted sm">audit: politikalar yalnızca olay üretir (<code>tetra getevents -o compact</code>). Meşru kullanım görmediyseniz kalkanı kaldırıp enforce ile yeniden uygulayın.</p>` : ""}
+    ${s.history?.length ? `<details class="mt"><summary class="sub-h">Geçmiş · ${s.history.length}</summary><ul class="er-list">${s.history.map((h) => `<li><span class="muted sm">${esc(fmtTime(h.at))}</span> ${esc(h.event)}${h.by ? ` <span class="muted sm">· ${esc(h.by)}</span>` : ""}</li>`).join("")}</ul></details>` : ""}
+  </div>`;
+}
+
+async function loadShieldCfg() {
+  try {
+    const c = State.sh.cfg = await Api.shieldCfg(), f = $("#shCfgForm");
+    f.auto.value = c.auto; f.defaultMode.value = c.defaultMode; f.autoRemove.checked = c.autoRemove; f.useAi.checked = c.useAi;
+    f.allowCidrs.value = (c.allowCidrs || []).join("\n"); f.tetragonUrl.value = c.tetragonUrl || ""; f.policyDir.value = c.policyDir; f.maxPerRun.value = c.maxPerRun;
+    $$("input[name=sev]", f).forEach((x) => (x.checked = c.severities.includes(x.value)));
+    $("#shCfgInfo").textContent = c.updatedAt ? `son değişiklik ${ago(c.updatedAt)}${c.updatedBy ? ` · ${c.updatedBy}` : ""}` : "";
+  } catch (e) { $("#shCfgInfo").textContent = e.message; }
+}
+
+async function newShieldModal() {
+  modal("Yeni eBPF kalkanı", `<form id="shNewForm" class="form">
+    <label>Sunucu<select class="input" name="server" required><option value="">yükleniyor…</option></select>
+      <small>Zafiyet torbası taranmış sunucular. Ön kontrol için sunucunun Trinity envanterinde olması gerekir.</small></label>
+    <label>Errata<select class="input" name="advisory" required><option value="">önce sunucu seçin</option></select></label>
+    <label>Mod<select class="input" name="mode"><option value="audit">audit — yalnızca izle</option><option value="enforce">enforce — engelle</option></select></label>
+    <div class="toolbar"><button class="btn primary" type="submit">${icon("shield", "i i-xs")}Ön kontrol yap ve üret</button><span class="muted sm">sunucuda değişiklik yapılmaz</span></div>
+  </form>`);
+  const f = $("#shNewForm");
+  f.mode.value = State.sh.cfg?.defaultMode || "audit";
+  try {
+    const l = State.vb.list || (State.vb.list = await Api.vulns());
+    const rows = l.items.filter((h) => h.summary?.errata);
+    f.server.innerHTML = rows.length
+      ? `<option value="">seçin</option>` + rows.map((h) => `<option value="${esc(h.key)}">${esc(h.key)}${h.inventoryName ? "" : " (yalnızca Satellite)"} · ${h.summary.errata} errata</option>`).join("")
+      : `<option value="">açık errata'sı olan sunucu yok — önce Zafiyet Torbası'nı tarayın</option>`;
+  } catch (e) { toast(e.message, true); }
+  f.server.onchange = async () => {
+    f.advisory.innerHTML = `<option value="">yükleniyor…</option>`;
+    try {
+      const b = await Api.vulnBag(f.server.value);
+      f.advisory.innerHTML = b.errata.map((e) => `<option value="${esc(e.errataId)}">${esc(e.errataId)} · ${esc(e.severity || "")} · ${esc((e.cves || []).slice(0, 2).join(", "))}${e.installable ? "" : " · yaması yok"}</option>`).join("");
+    } catch (e) { f.advisory.innerHTML = ""; toast(e.message, true); }
+  };
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const btn = f.querySelector("button[type=submit]");
+    btn.disabled = true;
+    btn.textContent = "Ön kontrol ve politika üretimi…";
+    try {
+      const sh = await Api.shieldGenerate(f.server.value, f.advisory.value, f.mode.value);
+      closeModal();
+      location.hash = `#/shield/${sh.id}`;
+    } catch (err) { toast(err.message, true); btn.disabled = false; btn.textContent = "Ön kontrol yap ve üret"; }
+  };
+}
+
+function bindShield() {
+  $("#shNew").onclick = newShieldModal;
+  $("#shAuto").onclick = async (e) => {
+    const b = e.currentTarget;
+    b.disabled = true;
+    try {
+      const r = await Api.shieldAuto();
+      toast(r.skipped ? "Otomatik mod kapalı — Kalkan ayarlarından açın" : `${r.created.length} kalkan üretildi, ${r.sent.length} onaya gönderildi${r.errors.length ? ` · ${r.errors.length} hata` : ""}`,
+        Boolean(r.errors?.length && !r.created.length));
+      State.sh.list = null;
+      if (location.hash.startsWith("#/shield/")) location.hash = "#/shield"; else loadShieldPage();
+    } catch (err) { toast(err.message, true); }
+    finally { b.disabled = false; }
+  };
+  $("#shCfgForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    try {
+      await Api.saveShieldCfg({ auto: f.auto.value, defaultMode: f.defaultMode.value, autoRemove: f.autoRemove.checked, useAi: f.useAi.checked,
+        severities: $$("input[name=sev]:checked", f).map((x) => x.value), allowCidrs: f.allowCidrs.value, tetragonUrl: f.tetragonUrl.value.trim(),
+        policyDir: f.policyDir.value.trim(), maxPerRun: +f.maxPerRun.value });
+      toast("Kalkan ayarları kaydedildi");
+      loadShieldCfg();
+    } catch (err) { toast(err.message, true); }
+  };
+  $("#shBody").addEventListener("click", async (e) => {
+    const row = e.target.closest("tr[data-href]");
+    if (row && !e.target.closest("a")) { location.hash = row.dataset.href; return; }
+    const s = State.sh.cur;
+    if (!s || !e.target.closest("button, input")) return;
+    const cp = e.target.closest("[data-sh-copy]");
+    if (cp) return copyText(s.mitigations[+cp.dataset.shCopy].content);
+    const sc = e.target.closest("[data-sh-script]");
+    if (sc) {
+      const apply = sc.dataset.shScript === "apply";
+      return download(`trinity-kalkan-${s.key}-${s.advisory.replace(":", "-")}-${apply ? `uygula-${s.mode}` : "kaldir"}.sh`, apply ? s.applyScript : s.removeScript, "text/x-shellscript");
+    }
+    const act = async (btn, fn, ok) => {
+      if (btn) btn.disabled = true;
+      try { State.sh.cur = await fn(); State.sh.list = null; renderShield(); if (ok) toast(ok); checkHealth(); }
+      catch (err) { toast(err.message, true); if (btn) btn.disabled = false; renderShield(); }
+    };
+    const mo = e.target.closest("[data-sh-mode]");
+    if (mo) return mo.dataset.shMode === s.mode ? null : act(mo, () => Api.shieldUpdate(s.id, { mode: mo.dataset.shMode }));
+    const mi = e.target.closest("[data-sh-mit]");
+    if (mi) return act(null, () => Api.shieldUpdate(s.id, { enabled: $$("[data-sh-mit]:checked", $("#shBody")).map((x) => x.dataset.shMit) }));
+    const dp = e.target.closest("[data-sh-deploy]");
+    if (dp) {
+      if (s.mode === "enforce" && !confirm("enforce modunda politikalar çağrıları engeller (Sigkill olanlar süreci sonlandırır). Playbook onayınızdan sonra uygulanır. Devam edilsin mi?")) return;
+      return act(dp, () => Api.shieldDeploy(s.id, s.mode), "MorpheusAI playbook'u üretti — onayınızı bekliyor");
+    }
+    const rm = e.target.closest("[data-sh-remove]");
+    if (rm) return act(rm, () => Api.shieldRemove(s.id), "Kaldırma playbook'u onayınızı bekliyor");
+    const mk = e.target.closest("[data-sh-mark]");
+    if (mk) return act(mk, () => Api.shieldMark(s.id, mk.dataset.shMark), mk.dataset.shMark === "active" ? "Kalkan etkin olarak işaretlendi" : "Kalkan kaldırıldı olarak işaretlendi");
+    if (e.target.closest("[data-sh-regen]")) {
+      $("#shBody").innerHTML = `<div class="card">${loadingView("Ön kontrol ve politika yeniden üretiliyor…")}</div>`;
+      try { State.sh.cur = await Api.shieldGenerate(s.key, s.advisory, s.mode); } catch (err) { toast(err.message, true); }
+      return renderShield();
+    }
+    if (e.target.closest("[data-sh-del]") && confirm("Kalkan kaydı silinsin mi?")) {
+      try { await Api.shieldDelete(s.id); State.sh.list = null; location.hash = "#/shield"; }
+      catch (err) { toast(err.message, true); }
+    }
+  });
 }
 
 function bindVulns() {
@@ -2934,6 +3194,7 @@ function bindEvents() {
   bindNotify();
   bindReport();
   bindVulns();
+  bindShield();
   bindAudit();
   bindOplogs();
   bindA2A();

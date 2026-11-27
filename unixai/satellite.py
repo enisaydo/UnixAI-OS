@@ -554,6 +554,12 @@ def scan_bags(user=None, verify: bool = True, only=None) -> dict:
             store.update(lastScan=iso_now(), scanBy=user, scanMs=int((time.monotonic() - t0) * 1000))
         store["hosts"] = hosts
         write_json(BAGS, store)
+    try:  # yaması uygulanan errata'ların eBPF kalkanları kaldırılmalı
+        from . import shield
+
+        shield.sync(hosts, user or "zafiyet taraması")
+    except Exception as e:
+        print(f"[kalkan] eşitleme: {e}", flush=True)
     oplog.log("satellite", "Zafiyet torbası taraması" + (f": {only}" if only else ""), user=user, hosts=len(new),
               errors=sum(1 for b in new if b.get("error")), ssh=sum(1 for b in new if b.get("source") == "ssh"),
               durationMs=int((time.monotonic() - t0) * 1000))

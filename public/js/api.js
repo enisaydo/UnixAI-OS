@@ -102,6 +102,17 @@ const Api = (() => {
     vulnBagScan: (key, verify = true) => request(`/vulns/${enc(key)}/scan`, { method: "POST", body: { verify } }),
     vulnBagSend: (key, severities, advisories) => request(`/vulns/${enc(key)}/send`, { method: "POST", body: { severities, advisories } }),
     erratum: (adv, server, refresh = false) => request(`/errata/${enc(adv)}?${new URLSearchParams({ ...(server ? { server } : {}), ...(refresh ? { refresh: "1" } : {}) })}`),
+    shields: () => request("/shields"),
+    shield: (id) => request(`/shields/${enc(id)}`),
+    shieldGenerate: (server, advisory, mode) => request("/shields", { method: "POST", body: { server, advisory, mode } }),
+    shieldUpdate: (id, body) => request(`/shields/${enc(id)}`, { method: "POST", body }),
+    shieldDeploy: (id, mode) => request(`/shields/${enc(id)}/deploy`, { method: "POST", body: { mode } }),
+    shieldRemove: (id) => request(`/shields/${enc(id)}/remove`, { method: "POST", body: {} }),
+    shieldMark: (id, status) => request(`/shields/${enc(id)}/mark`, { method: "POST", body: { status } }),
+    shieldDelete: (id) => request(`/shields/${enc(id)}`, { method: "DELETE" }),
+    shieldAuto: () => request("/shields/auto", { method: "POST", body: {} }),
+    shieldCfg: () => request("/integrations/shield"),
+    saveShieldCfg: (c) => request("/integrations/shield", { method: "POST", body: c }),
     connection: () => request("/connection"),
     saveConnection: (c) => request("/connection", { method: "POST", body: c }),
     testConnection: (step) => request("/connection/test", { method: "POST", body: { step } }),
@@ -148,6 +159,9 @@ GET  /api/vulns                  → sunucu bazında zafiyet torbaları (özet, 
 GET  /api/vulns/:sunucu          POST /api/vulns/:sunucu/scan   POST /api/vulns/:sunucu/send ← { severities[] | advisories[] }  → MorpheusAI playbook'u
 GET  /api/report?days=30         → yönetim raporu (filo sağlığı, trend, P1, zafiyetler, otomasyon)
 GET  /api/integrations/notify   POST /api/integrations/notify   POST /api/integrations/notify/test ← { channel? }  → Teams/Slack/webhook/e-posta
+GET  /api/shields                POST /api/shields ← { server, advisory, mode? }  → sunucuya özel eBPF kalkanı (taslak)
+GET  /api/shields/:id[/script?what=remove]   POST /api/shields/:id ← { mode, enabled[] }   POST /api/shields/:id/(deploy|remove|mark)
+POST /api/shields/auto           GET|POST /api/integrations/shield
 GET  /api/errata/:RHSA?server=&refresh=1 → errata içeriği (açıklama, çözüm, CVE, Bugzilla, paketler) + sunucuda kapatma adımları
 GET  /api/remediations[?server=] → gönderilen düzeltmeler ve MorpheusAI'deki güncel durum
      Servisler arası / MCP: Authorization: Bearer <UNIXAI_API_TOKEN>
